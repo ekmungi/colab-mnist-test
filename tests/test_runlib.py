@@ -48,6 +48,14 @@ def test_prune_checkpoints_keeps_only_the_newest(tmp_path):
     assert [s for s, _ in runlib.list_checkpoints(tmp_path)] == [300, 400]
 
 
+def test_prune_checkpoints_keeps_protected_names(tmp_path):
+    for step in (100, 200, 300, 400):
+        runlib.checkpoint_path(tmp_path, step).write_bytes(b"x")
+    removed = runlib.prune_checkpoints(tmp_path, keep=2, protect=frozenset({"checkpoint-00000100.pt"}))
+    assert [p.name for p in removed] == ["checkpoint-00000200.pt"]
+    assert [s for s, _ in runlib.list_checkpoints(tmp_path)] == [100, 300, 400]
+
+
 def test_prune_checkpoints_rejects_keep_below_one(tmp_path):
     with pytest.raises(ValueError):
         runlib.prune_checkpoints(tmp_path, keep=0)

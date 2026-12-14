@@ -1,0 +1,39 @@
+# Experiment specification for exp-904: the first systematic round on the problem that validation accuracy is below its
+# target. One change against the quick result of exp-903: the model. Everything else is held fixed.
+
+[experiment]
+id = "exp-904"
+task = "digit recognition"
+question = "The validation accuracy of the digit reader is 0.9546, below its target of 0.98: does the small convolutional network close the gap, with the epoch count, learning rate, batch size and seed held fixed?"
+hypothesis = "If the multilayer perceptron is replaced by the small convolutional network, validation accuracy moves from 0.9546 to about 0.98; the pass mark is validation accuracy of at least 0.98, and the recall of the digit 1 and macro F1 are reported beside it."
+kind = "explore"
+
+[data]
+name = "MNIST"
+mode = "fetch"   # the dataset's own source.md decides
+source = "MNIST, the files recorded in data/MNIST/source.md"
+class = "public"
+split = "mnist-v1"   # data/MNIST/splits/mnist-v1, written by make_split.py on 2026-12-12
+
+[train]
+model = "cnn"
+epochs = 1
+batch_size = 128
+lr = 0.001
+seed = 0
+checkpoint_every = 100
+heartbeat_every_s = 5.0
+headline = "accuracy"
+confidence_limit = 0.01
+train_score_items = 5000
+train_limit = 0
+val_limit = 0
+
+[budget]
+hardware = "free-tier T4 or CPU"
+max_hours = 0.5
+max_compute_units = 0
+max_retries = 2
+
+[stopping]
+ask_if = "validation accuracy is below the chance level after epoch 1, or the heartbeat is older than 120 seconds"

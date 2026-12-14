@@ -1,4 +1,11 @@
-"""Runs a notebook on a local Jupyter kernel one cell at a time, printing each cell's output, so problems show up before the notebook goes to Colab."""
+"""Runs a notebook on a local Jupyter kernel one cell at a time, printing each cell's output, so problems show up before the notebook goes to Colab.
+
+Reads: the notebook named on the command line, and the project's paths.py for the artifacts folder.
+Writes or returns: each code cell's output, printed as it runs; the executed copy of the notebook in the artifacts
+folder's scratch/notebook-out/ (never in the code folder, so no output is committed); exit code 1 when a cell fails.
+Used by: Anant or Claude at stage 2 and stage 4, with `uv run --extra local python tools/run_notebook_local.py
+notebooks/<name>.ipynb`, and tests/test_run_notebook_local.py.
+"""
 import argparse
 import sys
 from pathlib import Path
@@ -12,9 +19,8 @@ import paths  # noqa: E402
 
 
 def default_out_path(notebook, label="local", root=None):
-    """Returns <artifact root>/scratch/notebook-out/<name>.<label>.ipynb, where the artifact root is paths.artifact_root()."""
-    base = Path(root) if root else paths.artifact_root()
-    return base / "scratch" / "notebook-out" / f"{Path(notebook).stem}.{label}.ipynb"
+    """Returns <artifact root>/scratch/notebook-out/<name>.<label>.ipynb, built by paths.notebook_out_dir."""
+    return paths.notebook_out_dir(root) / f"{Path(notebook).stem}.{label}.ipynb"
 
 
 def render_output(output):
@@ -23,7 +29,7 @@ def render_output(output):
     if kind == "stream":
         return output.get("text", "")
     if kind in ("execute_result", "display_data"):
-        return output.get("data", {}).get("text/plain", "")
+        return output.get("data", {}).get("text/plain", "")  # a picture prints only its text form
     if kind == "error":
         return f"{output.get('ename')}: {output.get('evalue')}\n"
     return ""
@@ -39,12 +45,14 @@ def run_notebook(path, cwd, out_path=None, timeout=300, echo=print):
         timeout: seconds allowed per cell.
         echo: function used to print progress; replaced in tests.
     """
+    # 1. Read the notebook and prepare the kernel in the given working directory
     path = Path(path)
     out_path = Path(out_path) if out_path else default_out_path(path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     notebook = nbformat.read(path, as_version=4)
     client = NotebookClient(notebook, timeout=timeout, kernel_name="python3", resources={"metadata": {"path": str(cwd)}})
     status = 0
+    # 2. Run the code cells in order, printing each one's output, and stop at the first that fails
     with client.setup_kernel():
         for index, cell in enumerate(notebook.cells):
             if cell.cell_type != "code":
@@ -58,6 +66,7 @@ def run_notebook(path, cwd, out_path=None, timeout=300, echo=print):
                 echo(render_output(output).rstrip("\n"))
             if status:
                 break
+    # 3. Save the executed copy, outputs included, even after a failure
     nbformat.write(notebook, out_path)
     echo(f"wrote {out_path}")
     return status

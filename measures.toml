@@ -1,0 +1,42 @@
+# The measures this project agreed: how a result is judged, in two layers for each task. It is written from the
+# project's agreed decision record and rewritten whenever the way of judging changes. Copy it for the viewers with
+# `colabtool measures <repository> --artifacts <artifacts folder>`. A test run is refused when one of its targets
+# differs from this file, or when its deciding target is not the gate. No vault record number goes into this file.
+
+format = 1
+agreed = "2026-12-14"        # the date the decision record was agreed
+
+[[task]]
+name = "digit recognition"   # equals [experiment] task in the settings files
+target = ""                  # this project has one task, so no target folder
+kind = "classification"
+gate = { measure = "accuracy", group = "all" }   # the one measure that decides the single test reading
+link = "A form reader that reads most digits correctly can still miss the digit 1, which is thin and easy to lose, so the share of true 1s read as 1, told apart from all other digits together, is reported beside the overall accuracy that it is part of."
+
+[[task.measure]]
+name = "accuracy"
+group = "all"
+layer = "technology"
+better = "higher"
+target = 0.98
+compared_with = "0.9979 test accuracy on MNIST for a committee of 35 convolutional networks (Ciresan, Meier and Schmidhuber, CVPR 2012, arXiv:1202.2745v1)."
+meaning = "The share of all digits that the model reads correctly."
+
+[[task.measure]]
+name = "macro_f1"
+group = "all"
+layer = "technology"
+better = "higher"
+compared_with = "Rarely reported for MNIST; the plain average over the ten digits of the F1 score, shown so that a digit the model ignores is not hidden by the others."
+meaning = "The plain average over the ten digits of each digit's F1 score, which weighs every digit equally."
+
+[[task.measure]]
+name = "recall"
+group = "1"
+layer = "use"
+better = "higher"
+meaning = "The digit 1 told apart from all other digits together: the share of true 1s that the model reads as 1. A missed 1 at the start of an amount changes the amount on the form."
+
+[[task.class_group]]
+name = "the digit 1 against all other digits together"
+classes = ["1"]

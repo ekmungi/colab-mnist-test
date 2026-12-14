@@ -1,0 +1,155 @@
+{
+ "slug": "setup-flow",
+ "title": "What the setup cell does",
+ "description": "The setup cell does nothing on this computer; on a Colab machine it updates or clones the code, then connects Google Drive when results go to Drive, or points results at the machine's own disk when they do not.",
+ "direction": "TB",
+ "nodes": [
+  {
+   "id": "run",
+   "label": "Run the setup cell",
+   "shape": "start",
+   "row": 0,
+   "col": 1,
+   "width": 232
+  },
+  {
+   "id": "colab",
+   "label": "On a Colab machine?",
+   "shape": "check",
+   "row": 1,
+   "col": 1
+  },
+  {
+   "id": "cloned",
+   "label": "Code already there?",
+   "shape": "check",
+   "row": 2,
+   "col": 1
+  },
+  {
+   "id": "pull",
+   "label": "Update it",
+   "note": "git pull",
+   "row": 3,
+   "col": 0,
+   "width": 200
+  },
+  {
+   "id": "clone",
+   "label": "Clone the repository",
+   "note": "git clone",
+   "row": 3,
+   "col": 2,
+   "width": 200
+  },
+  {
+   "id": "m1",
+   "label": "join",
+   "shape": "merge",
+   "col": 1,
+   "row": 4
+  },
+  {
+   "id": "usedrive",
+   "label": "USE_DRIVE?",
+   "shape": "check",
+   "row": 5,
+   "col": 1
+  },
+  {
+   "id": "mount",
+   "label": "Connect Google Drive",
+   "note": "if not connected yet\napprove within two minutes",
+   "row": 6,
+   "col": 0,
+   "width": 216
+  },
+  {
+   "id": "disk",
+   "label": "Use the machine's disk",
+   "note": "lost when it stops",
+   "row": 6,
+   "col": 2,
+   "width": 216
+  },
+  {
+   "id": "m2",
+   "label": "join",
+   "shape": "merge",
+   "col": 1,
+   "row": 7
+  },
+  {
+   "id": "done",
+   "label": "Print where the code is",
+   "shape": "end",
+   "row": 8,
+   "col": 1,
+   "width": 232
+  }
+ ],
+ "edges": [
+  {
+   "from": "run",
+   "to": "colab"
+  },
+  {
+   "from": "colab",
+   "to": "done",
+   "label": "no",
+   "channel": "right",
+   "from_side": "right",
+   "to_side": "right"
+  },
+  {
+   "from": "colab",
+   "to": "cloned",
+   "label": "yes"
+  },
+  {
+   "from": "cloned",
+   "to": "pull",
+   "label": "yes"
+  },
+  {
+   "from": "cloned",
+   "to": "clone",
+   "label": "no"
+  },
+  {
+   "from": "pull",
+   "to": "m1"
+  },
+  {
+   "from": "clone",
+   "to": "m1"
+  },
+  {
+   "from": "usedrive",
+   "to": "mount",
+   "label": "yes"
+  },
+  {
+   "from": "usedrive",
+   "to": "disk",
+   "label": "no"
+  },
+  {
+   "from": "mount",
+   "to": "m2"
+  },
+  {
+   "from": "disk",
+   "to": "m2"
+  },
+  {
+   "from": "m1",
+   "to": "usedrive"
+  },
+  {
+   "from": "m2",
+   "to": "done"
+  }
+ ],
+ "columns": 3
+}

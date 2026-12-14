@@ -1,0 +1,57 @@
+# Settings of the test run exp-905: the kept model of exp-904/run-001, the small convolutional network, scored once on
+# the test part of the split mnist-v1 by run_eval.py. Everything below is recorded before the test. The script stops when
+# the model file has another checksum, and it counts this reading before it opens a test image. Start it with:
+#   python run_eval.py --spec specs/exp-905_test-run.toml --exp exp-905 --run-id run-001
+
+[experiment]
+id = "exp-905"
+task = "digit recognition"
+pipeline = "evaluate"
+question = "Does the kept model of exp-904, the small convolutional network, reach the agreed target of 0.98 accuracy on the MNIST test images of the split mnist-v1?"
+hypothesis = "The test accuracy is about 0.984, as on the validation part, with an interval above 0.98; the target that decides is accuracy over all digits of at least 0.98."
+kind = "confirm"
+
+[data]
+name = "MNIST"
+mode = "fetch"
+source = "MNIST, the files recorded in data/MNIST/source.md"
+class = "public"
+split = "mnist-v1"   # the split folder exp-904 trained on
+
+[evaluate]
+role = "test"
+metric = "accuracy"
+baseline = "0.9546, the validation accuracy of the quick multilayer perceptron of exp-903"
+groups = []
+confidence_limit = 0.01
+cutoffs = []
+seed = 0
+batch_size = 1000
+
+[[evaluate.data]]
+dataset = "MNIST"
+part = "test"
+split = "mnist-v1"
+
+[[evaluate.models]]
+name = "model"
+architecture = "cnn"
+run = "exp-904/run-001"
+file = "best.pt"
+sha256 = "c94f82f9e25c239fddcb12cb25224945742ea9f50ad3fa26efddf603d78ae216"
+
+[[evaluate.targets]]
+name = "accuracy"
+group = "all"
+value = 0.98
+better = "higher"
+decides = true
+
+[budget]
+hardware = "free-tier T4 or CPU"
+max_hours = 0.5
+max_compute_units = 0
+max_retries = 0
+
+[stopping]
+ask_if = "the heartbeat is older than 120 seconds"

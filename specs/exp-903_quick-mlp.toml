@@ -1,0 +1,39 @@
+# Experiment specification for exp-903: the quick-mode first result of the digit task. Quick mode, a prototype
+# result: it reads training and validation images only, and nothing it shows counts as a result of the project.
+
+[experiment]
+id = "exp-903"
+task = "digit recognition"
+question = "Quick mode, a prototype result: how well does the smallest model, a multilayer perceptron, read single digits after one epoch?"
+hypothesis = "One epoch of the multilayer perceptron reaches about 0.95 accuracy on the validation part of mnist-v1; there is no pass mark in quick mode."
+kind = "explore"
+
+[data]
+name = "MNIST"
+mode = "fetch"   # the dataset's own source.md decides
+source = "MNIST, the files recorded in data/MNIST/source.md"
+class = "public"
+split = "mnist-v1"   # data/MNIST/splits/mnist-v1, written by make_split.py on 2026-12-12
+
+[train]
+model = "mlp"
+epochs = 1
+batch_size = 128
+lr = 0.001
+seed = 0
+checkpoint_every = 100
+heartbeat_every_s = 5.0
+headline = "accuracy"
+confidence_limit = 0.01
+train_score_items = 5000
+train_limit = 0
+val_limit = 0
+
+[budget]
+hardware = "free-tier T4 or CPU"
+max_hours = 0.5
+max_compute_units = 0
+max_retries = 2
+
+[stopping]
+ask_if = "validation accuracy is below the chance level after epoch 1, or the heartbeat is older than 120 seconds"

@@ -1,11 +1,30 @@
 """Command-line training run for the Colab workflow (stage 5): builds data and model, calls the shared fit(), writes the run folder.
 
-Everything it writes goes to <artifact-root>/<exp>/<run-id>/: config.json, env.json, git.txt (written once),
-attempts.jsonl and metrics_history.jsonl (only appended to), heartbeat.json (overwritten), train.log,
-checkpoints/, metrics.json and a DONE marker. Running it again with the same run id resumes from the newest checkpoint.
+Everything it writes goes to <artifact-root>/<exp>/<run-id>/: config.json, env.json, git.txt, packages.txt,
+specification.toml, items.jsonl and run.json (written at the first start, run.json last), attempts.jsonl and
+metrics_history.jsonl (only appended to), epochs/ (one small file per finished epoch, never changed), heartbeat.json
+(overwritten), train.log, checkpoints/, the one kept model (best.pt or final.pt), predictions/validation.model.jsonl.gz,
+metrics.json and a DONE marker. Every reason to refuse a start is checked before anything is written. Running it again
+with the same run id resumes from the newest checkpoint, and stops when the run would differ from its run.json or
+config.json in anything but the trial and saving settings. Training ends by the written rules (epochs, watch, wait,
+min_change, final_model, val_every). The kept model is then scored on the validation data and on a training sample.
+A failed run says so in the heartbeat and attempts.jsonl and writes no metrics.json or DONE. The script never loads
+the test part: only run_eval.py does. The split named in [data] split decides the training and validation images:
+the script reads only its training.tsv and validation.tsv, and refuses to start before anything is written when the
+split folder or its report.md is missing. --train-limit and --val-limit take a seeded subset of a part for a short
+run; the [train] settings train_size and val_size of earlier versions are refused. A run in an experiment folder
+starts only when the experiment's card.json allows it and the code's measures.toml holds the measures it names
+(rungate.py); a smoke run in scratch/ needs no card.
+
+Reads: the experiment's card.json and the code's measures.toml, the command line, the settings file named by --spec, which is required (its task, its [train] values as the
+defaults and its [data] table as the data mode and the split), the split's training and validation part files, the
+MNIST training file through data.py, and the newest checkpoint.
+Writes or returns: the run folder's files listed above; exit code 0 when the run finished.
+Used by: a Colab machine for every full run and smoke test (`python train.py --spec specs/exp-001_<slug>.toml --exp
+exp-001 --run-id run-001`), started by launch_run.py, and tests/test_train_args.py, test_parity.py,
+test_epoch_files.py, test_train_stopping.py and test_train_format.py.
 """
 import argparse
-import datetime
 import random
 import re
 import sys
@@ -14,15 +33,20 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from torch.utils.data import Subset
 
 import callbacks
 import data
 import datastore
 import models
 import paths
-import quicktrain
+import runanswers
 import runlib
+import runresult
+import runstart
+import rungate
 import trainer
+import trainformat
 
 
 def spec_data_mode(spec, default="fetch"):
@@ -31,10 +55,12 @@ def spec_data_mode(spec, default="fetch"):
     A table with no `mode` means `default`. With several tables they must all agree, because one training run uses one
     mode; otherwise this raises SystemExit naming each table's mode and telling the user to pass --data-mode.
     """
+    # 1. Treat one [data] table and a list of [[data]] tables alike, labelling each by its name or position
     tables = spec.get("data", {})
     tables = tables if isinstance(tables, list) else [tables]
     labelled = [(t["name"] if isinstance(t.get("name"), str) else f"data[{i}]", t.get("mode", default))
                 for i, t in enumerate(tables) if isinstance(t, dict)]
+    # 2. Refuse tables that disagree, naming each one's mode
     modes = {mode for _, mode in labelled}
     if len(modes) > 1:
         listing = ", ".join(f"{label}: {mode}" for label, mode in labelled)
@@ -62,7 +88,7 @@ def train_table(spec):
     table = spec.get("train", {})
     if not isinstance(table, dict):
         raise SystemExit(f"the specification's train entry must be a [train] table, not {type(table).__name__}")
-    keys, result = {}, {}
+    keys, result = {}, {}  # keys remembers each name's original spelling, for the error message
     for key, value in table.items():
         name = key.replace("-", "_")
         if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", name):
@@ -82,7 +108,7 @@ def add_train_option(parser, name, value):
     non-empty list of one kind of number or text takes one or more values. Anything else raises SystemExit naming the key.
     """
     flag = f"--{name.replace('_', '-')}"
-    if isinstance(value, bool):
+    if isinstance(value, bool):  # checked first, because True is also an int in Python
         parser.add_argument(flag, type=parse_bool, nargs="?", const=True, default=value)
     elif type(value) in (int, float, str):
         parser.add_argument(flag, type=type(value), default=value)
@@ -100,39 +126,60 @@ def parse_args(argv=None):
     becomes a new option of its own (see add_train_option). Hyphens and underscores in [train] keys are interchangeable.
     --data-mode on the command line beats the specification's [data] mode.
     """
+    # 1. A first pass finds --spec and whether --data-mode was given, before the real parser exists
     pre = argparse.ArgumentParser(add_help=False)
     pre.add_argument("--spec", default=None)
     pre.add_argument("--data-mode", default=None)   # only read here, to know whether the user chose a mode; checked below
     known, _ = pre.parse_known_args(argv)
-    defaults = dict(epochs=3, batch_size=128, lr=1e-3, seed=0, checkpoint_every=100, heartbeat_every_s=5.0,
-                    train_size=55000, val_size=5000)
-    data_mode = "fetch"
+    # 2. The built-in defaults, then the specification's values over them; the sizes of earlier versions are refused
+    defaults = dict(epochs=3, batch_size=128, lr=1e-3, seed=0, checkpoint_every=100, heartbeat_every_s=5.0)
+    data_mode, split = "fetch", None
     if known.spec:
         spec = runlib.load_spec(known.spec)
-        defaults.update(train_table(spec))
+        table = train_table(spec)
+        trainformat.refuse_old_sizes(table)
+        defaults.update(table)
+        split = trainformat.spec_split(spec)
         if known.data_mode is None:
             data_mode = spec_data_mode(spec, data_mode)
+    # 3. The fixed options
     parser = argparse.ArgumentParser()
-    parser.add_argument("--spec", default=None, help="experiment specification (TOML); its [train] values are the defaults")
+    parser.add_argument("--spec", required=True, help="settings file (TOML); its task is recorded and its [train] values are the defaults")
     parser.add_argument("--data-mode", choices=datastore.MODES, default=data_mode,
                         help="fetch: download the dataset onto the machine's disk each session; store: read the kept copy in artifacts/data")
     parser.add_argument("--exp", default="exp-001", help="experiment folder, exp-NNN, or scratch for smoke runs")
     parser.add_argument("--run-id", default="run-001", help="run-NNN, or smoke-NNN inside scratch")
     parser.add_argument("--artifact-root", default=None, help="defaults to paths.artifact_root()")
+    parser.add_argument("--split", default=split, help="the split folder to read, by name; defaults to [data] split")
+    parser.add_argument("--train-limit", type=int, default=0,
+                        help="train on a seeded subset of this many training items (0 = the whole part), for short runs")
+    parser.add_argument("--val-limit", type=int, default=0,
+                        help="measure a seeded subset of this many validation items (0 = the whole part)")
     parser.add_argument("--max-steps", type=int, default=0, help="stop after this many steps (0 = no limit), for smoke tests")
     parser.add_argument("--step-sleep", type=float, default=0.0, help="seconds to sleep per step, to make a short run last longer")
     parser.add_argument("--keep-checkpoints", type=int, default=2)
     parser.add_argument("--model", choices=models.MODEL_NAMES, default="cnn")
     parser.add_argument("--augment", type=parse_bool, nargs="?", const=True, default=False,
                         help="random shift and rotation on the training images; --augment false turns off what the specification turns on")
-    fixed = set(vars(parser.parse_args([]))) | {"help"}
+    # The rules that end a run besides --epochs; fixed options, so that each keeps its type whatever the specification writes
+    parser.add_argument("--watch", default="val_loss", help="the validation measure that decides whether the model improved")
+    parser.add_argument("--wait", type=int, default=5, help="validation measurements in a row without an improvement before the run ends; 0 turns the rule off")
+    parser.add_argument("--min-change", type=float, default=0.0, help="the smallest change that counts as an improvement")
+    parser.add_argument("--final-model", default="best", help="best: keep the model of the best measurement as best.pt; last: keep the model at the end as final.pt")
+    parser.add_argument("--val-every", type=int, default=1, help="measure the validation data every this many epochs; the last epoch is always measured")
+    # The settings of the run format: the main score, the predictions kept, and the training sample scored at the end
+    parser.add_argument("--headline", default="accuracy", help="the name of the main score, measured on the validation data")
+    parser.add_argument("--confidence-limit", type=float, default=0.01, help="predictions less confident than this are not saved")
+    parser.add_argument("--train-score-items", type=int, default=5000, help="the size of the training sample scored after training")
+    # 4. Each default either sets a fixed option or becomes an option of its own
+    fixed = {action.dest for action in parser._actions}  # every declared option, read without parsing a command line
     for name, value in defaults.items():
         if name in fixed:
             parser.set_defaults(**{name: value})
         else:
             add_train_option(parser, name, value)
     args = parser.parse_args(argv)
-    # A default does not go through `choices`, so a bad value from the specification is checked here.
+    # 5. A default does not go through `choices`, so a bad value from the specification is checked here.
     if args.model not in models.MODEL_NAMES:
         parser.error(f"model {args.model!r} is not one of {list(models.MODEL_NAMES)}")
     if args.data_mode not in datastore.MODES:
@@ -147,94 +194,163 @@ def set_seeds(seed):
     torch.manual_seed(seed)
 
 
-def now_iso():
-    """Returns the current UTC time as an ISO 8601 string, for the history files."""
-    return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+now_iso = runresult.now_iso  # the time format of the history files, shared with the record of a failure
 
 
 class LogCallback(trainer.Callback):
-    """Prints and logs one line at the end of each epoch, and appends it to metrics_history.jsonl."""
+    """Records each finished epoch: one log line, one line in metrics_history.jsonl and one small file in epochs/ that never changes."""
 
-    def __init__(self, say, history_path):
+    def __init__(self, say, run_dir, attempt):
+        """Takes the function that prints and logs a line, the run folder, and which start of the run this is (1 for the first)."""
         self.say = say
-        self.history_path = history_path
+        self.run_dir = Path(run_dir)
+        self.attempt = attempt
+        self.step_losses = []  # the losses of the steps taken since the last finished epoch
+
+    def on_step(self, state, loss, model, optimizer):
+        """Remembers the step's loss for the epoch's mean training loss."""
+        self.step_losses.append(loss)
 
     def on_epoch_end(self, state, metrics, model, optimizer):
-        self.say(f"epoch {state.epoch} done step={state.step} val_loss={metrics['val_loss']:.4f} val_acc={metrics['val_acc']:.4f}")
-        runlib.append_jsonl(self.history_path, {"time": now_iso(), "epoch": state.epoch, "step": state.step, **metrics})
+        """Logs the epoch and saves its numbers in the history and in a file of their own.
 
+        An epoch without a validation measurement has its training loss only, in the log line and in the files.
+        """
+        # The mean over the steps costs nothing, while measuring the whole training set again would slow every epoch down.
+        # A resume can finish an epoch whose steps were all taken before it; that epoch then has no training loss.
+        trained = {"train_loss": sum(self.step_losses) / len(self.step_losses)} if self.step_losses else {}
+        self.step_losses = []
+        row = {"time": now_iso(), "epoch": state.epoch, "step": state.step, **trained, **metrics}  # a measured train_loss wins
+        shown = "".join(f" {name}={row[name]:.4f}" for name in ("train_loss", "val_loss", "val_acc") if name in row)
+        self.say(f"epoch {state.epoch} done step={state.step}{shown}")
+        runlib.append_jsonl(self.run_dir / "metrics_history.jsonl", row)
+        runlib.write_epoch_file(self.run_dir, state.epoch, self.attempt, row)
 
-def run(args, train_set, val_set, test_set, say=print):
+def run(args, train_set, val_set, say=print, train_plain=None, *, rows):
     """Trains (or resumes) on the given datasets and returns the metrics dict that was written to metrics.json.
 
-    The datasets are passed in, so tests can use small synthetic ones and the script uses MNIST.
+    The datasets are passed in, so tests can use small synthetic ones and the script uses MNIST. `rows` is (training
+    rows, validation rows) of the split, one splitfolder.SplitRow per item of each dataset in the same order: they
+    give the item and unit keys that run.json, items.jsonl and the predictions record. There is no test set:
+    only the test script reads test data, so that no training choice can depend on it. `train_plain` holds the
+    training images without random changes, for scoring the training sample; it defaults to train_set. Every reason
+    to refuse the start is checked before anything is written. Any error after run.json is written writes the
+    heartbeat "failed" and a "failed" line in attempts.jsonl, writes no metrics.json and no DONE, and is raised again.
     """
+    # 1. The refusals, before anything is written: the six settings that end the run, the settings of the format,
+    #    the task, a folder of the older scripts, and a description that differs from the one saved under this number
+    rule = runresult.check_settings(args)
+    trainformat.check_settings(args)
+    task = trainformat.read_task(args.spec)
     root = Path(args.artifact_root) if args.artifact_root else paths.artifact_root()
     run_dir = paths.run_dir(args.exp, args.run_id, root)
+    runstart.refuse_old_folder(run_dir)
+    parts = trainformat.describe(*rows, args.split, root)
+    code, uncommitted = runstart.code_state(paths.project_root())
+    run_doc = runstart.plain(trainformat.build_run(args, task, parts, runstart.start_time(), uncommitted))
+    config = {k: v for k, v in vars(args).items()}
+    runstart.refuse_bad_start(run_dir, run_doc, config)
+
+    # 2. A fresh, seeded model, then the describing files, the attempts line and run.json last
     checkpoint_dir = run_dir / "checkpoints"
-    checkpoint_dir.mkdir(parents=True, exist_ok=True)
     set_seeds(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = models.build_model(args.model).to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
+    resume_from, gpu = runlib.latest_checkpoint(checkpoint_dir), runstart.gpu_name()
+    runresult.check_best_checkpoint(checkpoint_dir, resume_from, args.final_model)   # refused before the first write
+    runstart.write_start(run_dir, run=run_doc, config=config, code=code, spec_path=args.spec, parts=parts,
+                         env=runlib.environment_info({"torch": torch.__version__, "device": str(device), "gpu": gpu}),
+                         attempt={"step": trainformat.checkpoint_step(resume_from), "checkpoint": resume_from.name
+                                  if resume_from else None, "device": str(device), "code": code, "gpu": gpu})
+    checkpoint_dir.mkdir(parents=True, exist_ok=True)
+    if run_doc["overlap"][0]["items"]:
+        say(f"warning: the training and validation data share {run_doc['overlap'][0]['items']} items")
 
-    # Files that describe the run are written on the first attempt only and never changed afterwards.
-    runlib.write_once(run_dir / "config.json", {k: v for k, v in vars(args).items()})
-    runlib.write_once(run_dir / "env.json", runlib.environment_info(
-        {"torch": torch.__version__, "device": str(device), "gpu": torch.cuda.get_device_name(0) if device.type == "cuda" else None}))
-    runlib.write_once(run_dir / "git.txt", runlib.read_code_version(paths.project_root()))
-
-    state, resume_from = trainer.TrainState(), runlib.latest_checkpoint(checkpoint_dir)
+    # 3. The callbacks: an epoch's line and file come before its checkpoint, and position remembers where training
+    #    stands, so that a failure can say it
     checkpoints = callbacks.CheckpointCallback(checkpoint_dir, args.checkpoint_every, args.keep_checkpoints)
-    if resume_from is not None:
-        state = callbacks.CheckpointCallback.load(resume_from, model, optimizer, device)
-        checkpoints.last = resume_from.name
-        say(f"resumed from {resume_from.name} at step {state.step}")
     heartbeat = callbacks.HeartbeatCallback(run_dir / "heartbeat.json", args.heartbeat_every_s, lambda: checkpoints.last)
-    say(f"start device={device} torch={torch.__version__} model={args.model} epochs={args.epochs} batch={args.batch_size} seed={args.seed}")
-    runlib.append_jsonl(run_dir / "attempts.jsonl", {
-        "time": now_iso(), "event": "resume" if resume_from else "start", "step": state.step,
-        "checkpoint": resume_from.name if resume_from else None, "device": str(device)})
+    position = runresult.Position(trainer.TrainState(rule=rule))
+    try:
+        # 4. The heartbeat says "running" before the old results go; then resume from the newest checkpoint
+        runstart.clear_old_results(run_dir, lambda: heartbeat.finish(position.state, None, "running"))
+        state = trainer.TrainState(rule=rule)
+        if resume_from is not None:
+            state = callbacks.CheckpointCallback.load(resume_from, model, optimizer, device, rule=rule)
+            checkpoints.last = resume_from.name
+            ended = f"; training had already ended ({state.reason}), so only the results are written" if state.reason else ""
+            say(f"resumed from {resume_from.name} at step {state.step}{ended}")
+        position.state = state
+        say(f"start device={device} torch={torch.__version__} model={args.model} epochs={args.epochs} batch={args.batch_size} seed={args.seed}")
 
-    started = time.time()
-    history, state, stopped_early = trainer.fit(
-        model, optimizer, train_set, val_set, args.epochs, args.batch_size, device, args.seed, state,
-        [checkpoints, heartbeat, LogCallback(say, run_dir / "metrics_history.jsonl")], args.max_steps, args.step_sleep,
-        eval_train=False)
+        # 5. Train with the shared loop until a rule ends the run; a state that holds a reason trains nothing, and
+        #    eval_train=False skips measuring the whole training set each epoch, to save time
+        runanswers.rehearse(model, val_set, device)
+        started = time.time()
+        log = LogCallback(say, run_dir, runlib.attempt_number(run_dir / "attempts.jsonl"))
+        history, state, reason = trainer.fit(
+            model, optimizer, train_set, val_set, args.epochs, args.batch_size, device, args.seed, state,
+            [position, log, checkpoints, heartbeat], args.max_steps, args.step_sleep, eval_train=False,
+            val_every=args.val_every)
 
-    metrics = {
-        "run_id": args.run_id, "exp": args.exp, "model": args.model, "steps": state.step, "epochs_completed": state.epoch,
-        "stopped_early": stopped_early,
-        "val_accuracy": quicktrain.accuracy(model, torch.utils.data.DataLoader(val_set, batch_size=1000), device),
-        "test_accuracy": quicktrain.accuracy(model, torch.utils.data.DataLoader(test_set, batch_size=1000), device),
-        "seconds": round(time.time() - started, 1), "device": str(device), "torch": torch.__version__,
-        "seed": args.seed, "resumed_from": resume_from.name if resume_from else None,
-    }
-    runlib.write_json_atomic(run_dir / "metrics.json", metrics)
-    heartbeat.finish(state, history["step_loss"][-1] if history["step_loss"] else None, "done")
-    runlib.append_jsonl(run_dir / "attempts.jsonl", {
-        "time": now_iso(), "event": "stopped" if stopped_early else "finish", "step": state.step})
-    (run_dir / "DONE").write_text("finished\n")
-    say(f"finished {metrics}")
-    return metrics
+        # 6. Keep one model and score it on the validation data and a training sample; the validation predictions
+        #    are saved first. metrics.json is checked before it is written, then the last heartbeat, line and DONE
+        kept = runresult.keep_model(run_dir, checkpoint_dir, model, state, args.final_model)
+        model.load_state_dict(torch.load(run_dir / kept["file"], map_location=device, weights_only=True))
+        scores = trainformat.score(model, train_plain or train_set, val_set, parts, args, device, run_dir)
+        metrics = trainformat.build_metrics(run_doc, reason=reason, seconds=round(time.time() - started, 1),
+                                            state=state, kept=kept, scores=scores)
+        runlib.write_json_atomic(run_dir / "metrics.json", metrics)
+        heartbeat.finish(state, history["step_loss"][-1] if history["step_loss"] else None, "done")
+        runlib.append_jsonl(run_dir / "attempts.jsonl", {
+            "time": now_iso(), "event": "stopped" if reason == "step limit" else "finish", "step": state.step})
+        (run_dir / "DONE").write_text("finished\n")
+        headline = [r for r in metrics["results"] if (r["name"], r["role"], r["group"]) == (args.headline, "validation", "all")]
+        shown = f", validation {args.headline} = {headline[0]['value']:.4f}" if headline else ""
+        say(f"finished: {reason}, kept {kept['file']} from epoch {kept['epoch']}{shown}")
+        return metrics
+    except BaseException as error:
+        # 7. Any error after the start was accepted: drop metrics.json and DONE, which an error in the last writes
+        #    would leave, say "failed" in the heartbeat and attempts.jsonl, then raise it again
+        runstart.remove_finished(run_dir)
+        runresult.record_failure(run_dir, heartbeat, error, position)
+        raise
 
 
 def main(argv=None):
-    """Command line entry point: builds the MNIST datasets, then calls run()."""
+    """Command line entry point: reads the split's training and validation parts of MNIST, then calls run()."""
+    # 1. Read the arguments and check the split folder and its report, before anything is written
     args = parse_args(argv)
     root = Path(args.artifact_root) if args.artifact_root else paths.artifact_root()
+    split_dir = trainformat.split_folder(root, data.MNIST_NAME, args.split)
+    # The experiment's card must allow the run, before any data is read or the run folder exists, so a refusal is
+    # quick and leaves no folder behind
     run_dir = paths.run_dir(args.exp, args.run_id, root)
+    notes = rungate.check(run_dir, task=trainformat.read_task(args.spec), kind="training")
+
+    # 2. Load the MNIST training images only and take the split's two parts, with any limit; the training sample is
+    #    scored on the same images without random changes
+    train_full, val_source = data.load_training_data(paths.data_dir(root), args.augment, mode=args.data_mode)
+    try:
+        train_set, val_set, train_rows, val_rows = data.split_sets(
+            split_dir, train_full, val_source, train_limit=args.train_limit, val_limit=args.val_limit, seed=args.seed)
+    except ValueError as problem:   # a changed part file, a negative limit, or a split of other images
+        raise SystemExit(f"the split {args.split!r} cannot be used: {problem}") from problem
+
+    # 3. Open the log in the run folder, say which limit took a whole part, and train
     run_dir.mkdir(parents=True, exist_ok=True)
-    log = open(run_dir / "train.log", "a", buffering=1)
+    log = open(run_dir / "train.log", "a", buffering=1)  # line-buffered, so each line reaches the file at once
 
     def say(message):
+        """Prints a message and appends it, with the time, to train.log."""
         line = f"{time.strftime('%H:%M:%S')} {message}"
         print(line, flush=True)
         log.write(line + "\n")
 
-    train_full, val_source, test_set = data.load_mnist(paths.data_dir(root), args.augment, mode=args.data_mode)
-    train_set, val_set, _, _ = data.make_sets(train_full, val_source, args.train_size, args.val_size, args.seed)
-    run(args, train_set, val_set, test_set, say)
+    for note in notes + trainformat.limit_notes(args, train_rows, val_rows):
+        say(note)
+    run(args, train_set, val_set, say, train_plain=Subset(val_source, train_set.indices), rows=(train_rows, val_rows))
     return 0
 
 

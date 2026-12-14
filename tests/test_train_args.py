@@ -1,9 +1,12 @@
-"""Tests for how train.py reads the data mode from the experiment specification and the command line."""
+"""Tests for how train.py reads the data mode and the rules that end a run from the specification and the command line."""
+from pathlib import Path
+
 import pytest
 
 pytest.importorskip("torch")
 
 import train  # noqa: E402
+from train_settings import settings_file  # noqa: E402
 
 
 def write_spec(path, data_table):
@@ -12,8 +15,23 @@ def write_spec(path, data_table):
     return str(path)
 
 
-def test_the_data_mode_defaults_to_fetch():
-    assert train.parse_args([]).data_mode == "fetch"
+def test_train_args_requires_spec():
+    # The task and the copy of the settings come from the settings file, so a run without one cannot start.
+    with pytest.raises(SystemExit) as refused:
+        train.parse_args(["--exp", "exp-001", "--run-id", "run-001"])
+    assert refused.value.code == 2
+
+
+def test_the_settings_of_the_run_format_have_their_starting_values(tmp_path):
+    args = train.parse_args(["--spec", settings_file(tmp_path)])
+    assert (args.headline, args.confidence_limit, args.train_score_items) == ("accuracy", 0.01, 5000)
+    spec = settings_file(tmp_path, 'headline = "macro_f1"\nconfidence_limit = 0.05\ntrain_score_items = 200')
+    args = train.parse_args(["--spec", spec, "--train-score-items", "300"])
+    assert (args.headline, args.confidence_limit, args.train_score_items) == ("macro_f1", 0.05, 300)
+
+
+def test_the_data_mode_defaults_to_fetch(tmp_path):
+    assert train.parse_args(["--spec", settings_file(tmp_path)]).data_mode == "fetch"
 
 
 def test_the_data_mode_comes_from_the_specification(tmp_path):
@@ -26,9 +44,26 @@ def test_the_command_line_overrides_the_specification(tmp_path):
     assert train.parse_args(["--spec", spec, "--data-mode", "fetch"]).data_mode == "fetch"
 
 
-def test_an_unknown_data_mode_is_rejected():
+def test_the_rules_that_end_a_run_have_their_starting_values(tmp_path):
+    args = train.parse_args(["--spec", settings_file(tmp_path)])
+    assert (args.watch, args.wait, args.min_change, args.final_model, args.val_every) == ("val_loss", 5, 0.0, "best", 1)
+
+
+def test_the_rules_that_end_a_run_come_from_the_specification_and_the_command_line(tmp_path):
+    spec = tmp_path / "spec.toml"
+    spec.write_text('[train]\nwatch = "val_acc"\nwait = 2\nmin_change = 0\nfinal_model = "last"\nval_every = 3\n')
+    args = train.parse_args(["--spec", str(spec), "--min-change", "0.01"])
+    assert (args.watch, args.wait, args.min_change, args.final_model, args.val_every) == ("val_acc", 2, 0.01, "last", 3)
+
+
+def test_the_training_script_has_no_call_that_loads_test_data():
+    text = Path(train.__file__).read_text(encoding="utf-8")
+    assert "load_test_data" not in text and "test_set" not in text and "load_training_data" in text
+
+
+def test_an_unknown_data_mode_is_rejected(tmp_path):
     with pytest.raises(SystemExit):
-        train.parse_args(["--data-mode", "sometimes"])
+        train.parse_args(["--spec", settings_file(tmp_path), "--data-mode", "sometimes"])
 
 
 def write_text_spec(path, text):
@@ -133,8 +168,9 @@ def test_the_augment_flag_can_be_turned_off_on_the_command_line_when_the_file_tu
     spec = write_text_spec(tmp_path / "spec.toml", '[train]\naugment = true\n')
     assert train.parse_args(["--spec", spec]).augment is True
     assert train.parse_args(["--spec", spec, "--augment", "false"]).augment is False
-    assert train.parse_args(["--augment"]).augment is True
-    assert train.parse_args([]).augment is False
+    plain = settings_file(tmp_path)
+    assert train.parse_args(["--spec", plain, "--augment"]).augment is True
+    assert train.parse_args(["--spec", plain]).augment is False
 
 
 def test_a_list_valued_train_key_takes_one_or_more_values_of_its_own_type(tmp_path):

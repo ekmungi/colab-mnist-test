@@ -1,0 +1,115 @@
+{
+ "slug": "training-loop",
+ "title": "One call of trainer.fit",
+ "description": "Flowchart of trainer.fit: each epoch shuffles the training images with the seed, trains on them one batch at a time, then measures loss and accuracy on the training and validation sets and adds one row to the history, until the last epoch.",
+ "columns": 3,
+ "nodes": [
+  {
+   "id": "start",
+   "label": "Call trainer.fit",
+   "shape": "start",
+   "note": "with EPOCHS, BATCH_SIZE and SEED",
+   "width": 264,
+   "row": 0,
+   "col": 1
+  },
+  {
+   "id": "shuffle",
+   "label": "Shuffle the training images",
+   "note": "the order depends on SEED and the epoch",
+   "width": 264,
+   "row": 1,
+   "col": 1
+  },
+  {
+   "id": "batch",
+   "label": "Train on one batch",
+   "note": "predict, measure the loss, adjust the weights",
+   "width": 264,
+   "row": 2,
+   "col": 1
+  },
+  {
+   "id": "more",
+   "label": "Batches left?",
+   "shape": "check",
+   "row": 3,
+   "col": 1
+  },
+  {
+   "id": "measure",
+   "label": "Measure loss and accuracy",
+   "note": "on the training and validation sets",
+   "width": 264,
+   "row": 4,
+   "col": 1
+  },
+  {
+   "id": "row",
+   "label": "Add one row to the history",
+   "width": 264,
+   "row": 5,
+   "col": 1
+  },
+  {
+   "id": "epochs",
+   "label": "Epochs left?",
+   "shape": "check",
+   "row": 6,
+   "col": 1
+  },
+  {
+   "id": "done",
+   "label": "Return the history",
+   "shape": "end",
+   "width": 264,
+   "row": 7,
+   "col": 1
+  }
+ ],
+ "edges": [
+  {
+   "from": "start",
+   "to": "shuffle"
+  },
+  {
+   "from": "shuffle",
+   "to": "batch"
+  },
+  {
+   "from": "batch",
+   "to": "more"
+  },
+  {
+   "from": "more",
+   "to": "batch",
+   "label": "yes",
+   "from_side": "right",
+   "to_side": "right",
+   "channel": "right"
+  },
+  {
+   "from": "more",
+   "to": "measure",
+   "label": "no"
+  },
+  {
+   "from": "measure",
+   "to": "row"
+  },
+  {
+   "from": "row",
+   "to": "epochs"
+  },
+  {
+   "from": "epochs",
+   "to": "shuffle",
+   "label": "yes"
+  },
+  {
+   "from": "epochs",
+   "to": "done",
+   "label": "no"
+  }
+ ]
+}

@@ -18,6 +18,20 @@ def test_append_jsonl_only_grows_and_read_jsonl_returns_every_line_in_order(tmp_
     runlib.append_jsonl(path, {"event": "start"})
     runlib.append_jsonl(path, {"event": "resume", "step": 5})
     assert runlib.read_jsonl(path) == [{"event": "start"}, {"event": "resume", "step": 5}]
+    assert path.read_text(encoding="utf-8") == '{"event": "start"}\n{"event": "resume", "step": 5}\n'   # no blank lines
+
+
+def test_append_jsonl_starts_a_new_line_after_a_line_that_was_cut_off(tmp_path):
+    path = tmp_path / "attempts.jsonl"
+    path.write_text('{"event": "start"}\n{"time": 1, "event": "fai', encoding="utf-8")   # a machine lost mid-write
+    runlib.append_jsonl(path, {"event": "resume"})
+    assert path.read_text(encoding="utf-8").splitlines()[-1] == '{"event": "resume"}'
+
+
+def test_attempt_number_skips_a_line_that_is_not_json_and_counts_the_starts_around_it(tmp_path):
+    path = tmp_path / "attempts.jsonl"
+    path.write_text('{"event": "start"}\n{"time": 1, "event": "fai\n{"event": "resume"}\n', encoding="utf-8")
+    assert runlib.attempt_number(path) == 2
 
 
 def test_code_version_prefers_the_marker_file_then_git_then_unknown(tmp_path):
